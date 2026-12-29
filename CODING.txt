@@ -1,0 +1,103 @@
+#include <DHT.h>
+
+// Pin configuration
+#define DHT_PIN A0
+#define DHT_TYPE DHT22
+
+#define GREEN PB0
+#define YELLOW PB1
+#define RED PB2
+
+// Temperature thresholds
+#define LOW_TEMP 25.0
+#define HIGH_TEMP 30.0
+
+DHT dht(DHT_PIN, DHT_TYPE);
+
+void setup()
+{
+  Serial.begin(9600);
+
+  pinMode(GREEN, OUTPUT);
+  pinMode(YELLOW, OUTPUT);
+  pinMode(RED, OUTPUT);
+
+  // Initially turn OFF all LEDs
+  digitalWrite(GREEN, LOW);
+  digitalWrite(YELLOW, LOW);
+  digitalWrite(RED, LOW);
+
+  dht.begin();
+
+  Serial.println("================================");
+  Serial.println(" STM32 TEMPERATURE MONITORING");
+  Serial.println("================================");
+}
+
+void loop()
+{
+  // Read sensor values
+  float temperature = dht.readTemperature();
+  float humidity = dht.readHumidity();
+
+  // Check sensor reading
+  if (isnan(temperature) || isnan(humidity))
+  {
+    Serial.println("ERROR: DHT22 Sensor Reading Failed!");
+
+    digitalWrite(GREEN, LOW);
+    digitalWrite(YELLOW, LOW);
+    digitalWrite(RED, LOW);
+
+    delay(2000);
+    return;
+  }
+
+  // Display sensor readings
+  Serial.println("--------------------------------");
+
+  Serial.print("Temperature: ");
+  Serial.print(temperature);
+  Serial.println(" C");
+
+  Serial.print("Humidity: ");
+  Serial.print(humidity);
+  Serial.println(" %");
+
+  // Temperature-based LED control
+
+  if (temperature < LOW_TEMP)
+  {
+    digitalWrite(GREEN, HIGH);
+    digitalWrite(YELLOW, LOW);
+    digitalWrite(RED, LOW);
+
+    Serial.println("Condition: NORMAL");
+    Serial.println("GREEN LED: ON");
+  }
+
+  else if (temperature <= HIGH_TEMP)
+  {
+    digitalWrite(GREEN, LOW);
+    digitalWrite(YELLOW, HIGH);
+    digitalWrite(RED, LOW);
+
+    Serial.println("Condition: MODERATE");
+    Serial.println("YELLOW LED: ON");
+  }
+
+  else
+  {
+    digitalWrite(GREEN, LOW);
+    digitalWrite(YELLOW, LOW);
+    digitalWrite(RED, HIGH);
+
+    Serial.println("Condition: HIGH TEMPERATURE");
+    Serial.println("RED LED: ON");
+  }
+
+  Serial.println("--------------------------------");
+
+  // DHT22 sampling interval
+  delay(2000);
+}

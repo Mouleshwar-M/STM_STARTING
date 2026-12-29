@@ -1,0 +1,51 @@
+STM32-Based Temperature Monitoring System Using DHT22
+
+Project Overview
+
+This project implements a temperature monitoring and alert system using the STM32 NUCLEO-C031C6 development board and DHT22 digital temperature and humidity sensor.
+
+The system continuously monitors environmental temperature and controls three LEDs according to predefined temperature thresholds.
+
+Hardware Components
+
+- STM32 NUCLEO-C031C6
+- DHT22 Sensor
+- Red LED
+- Yellow LED
+- Green LED
+- 220Ω resistors
+- 10kΩ pull-up resistor
+
+GPIO Configuration
+
+| Component | STM32 GPIO |
+|---|---|
+| DHT22 DATA | PA0 |
+| Green LED | PB0 |
+| Yellow LED | PB1 |
+| Red LED | PB2 |
+
+Working Principle
+
+The DHT22 sensor measures the surrounding temperature and humidity.
+
+The STM32 microcontroller reads the sensor data and compares the temperature against predefined thresholds.
+
+- Below 25°C: Green LED ON.
+- 25°C to 30°C: Yellow LED ON.
+- Above 30°C: Red LED ON.
+
+The sensor is read at a 2-second interval.
+
+Software Requirements
+
+- Arduino IDE
+- STM32duino Board Package
+- Adafruit DHT Sensor Library
+- Adafruit Unified Sensor Library
+
+Project Outcome
+
+Successfully implemented a temperature-based three-level indication system using STM32 GPIO control and digital sensor interfacing.
+
+The project demonstrates digital communication, sensor acquisition, conditional logic, and embedded hardware interfacing.
