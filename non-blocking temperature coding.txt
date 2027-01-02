@@ -1,0 +1,354 @@
+/*
+ * Project:     Non-Blocking Temperature Monitoring & Multi-Rate LED Control
+ * Target MCU:  STM32C031C6 (NUCLEO-C031C6, ARM Cortex-M0+ @ 48 MHz)
+ * Simulator:   Wokwi (board-st-nucleo-c031c6)
+ * Framework:   Arduino_Core_STM32 (stm32duino)
+ *
+ * Assignment:  Timers and Non-Blocking Code
+ *   - No delay() in main loop()
+ *   - Hardware timer interrupt (TIM14 @ 2 Hz / 500 ms base tick) used properly
+ *   - Multiple cooperative tasks running at distinct rates:
+ *       * Task 1 (2000 ms / 0.5 Hz): Read DHT22 + update 3 status LEDs (PB0/PB1/PB2)
+ *       * Task 2 (1000 ms / 1.0 Hz): Print telemetry & loop-health stats to Serial
+ *       * Task 3 ( 500 ms / 2.0 Hz): Toggle onboard heartbeat LED (PA5 / LD4)
+ *
+ * Hardware Pinout:
+ *   DHT22 DATA  -> PA0 (with 10 kOhm pull-up to 3.3V)
+ *   Green LED   -> PB0 (220 Ohm resistor to GND)  -- Temp < 25.0 C
+ *   Yellow LED  -> PB1 (220 Ohm resistor to GND)  -- 25.0 C <= Temp < 30.0 C
+ *   Red LED     -> PB2 (220 Ohm resistor to GND)  -- Temp >= 30.0 C
+ *   Heartbeat   -> LED_BUILTIN (PA5, onboard LD4)
+ */
+
+#include <Arduino.h>
+#include <DHT.h>
+
+// ---------------------------------------------------------------------------
+// Hardware Configuration
+// ---------------------------------------------------------------------------
+constexpr uint8_t DHT_PIN = PA0;
+constexpr uint8_t DHT_TYPE = DHT22;
+
+constexpr uint8_t LED_GREEN_PIN = PB0;
+constexpr uint8_t LED_YELLOW_PIN = PB1;
+constexpr uint8_t LED_RED_PIN = PB2;
+constexpr uint8_t LED_HEARTBEAT_PIN = LED_BUILTIN;  // PA5 on NUCLEO-C031C6
+
+// ---------------------------------------------------------------------------
+// Timing Configuration (Derived from TIM14 Hardware Timer @ 2 Hz / 500 ms)
+// ---------------------------------------------------------------------------
+constexpr uint32_t TIMER_TICK_HZ = 2U;        // 2 Hz => 500 ms per hardware tick
+constexpr uint32_t HEARTBEAT_TICKS = 1U;      // 1 * 500 ms =  500 ms (2.0 Hz)
+constexpr uint32_t SERIAL_REPORT_TICKS = 2U;  // 2 * 500 ms = 1000 ms (1.0 Hz)
+constexpr uint32_t SENSOR_READ_TICKS = 4U;    // 4 * 500 ms = 2000 ms (0.5 Hz)
+
+// Temperature thresholds (Celsius)
+constexpr float TEMP_WARN_C = 25.0f;
+constexpr float TEMP_ALERT_C = 30.0f;
+
+// Consecutive DHT22 read failures before switching LEDs to fault indication
+constexpr uint8_t MAX_CONSECUTIVE_ERRORS = 3U;
+
+// ---------------------------------------------------------------------------
+// Peripherals & Shared ISR State
+// ---------------------------------------------------------------------------
+DHT g_dht(DHT_PIN, DHT_TYPE);
+
+// Global scope is mandatory for HardwareTimer in stm32duino.
+// TIM14 is a general-purpose 16-bit timer available on STM32C031C6.
+HardwareTimer g_schedulerTimer(TIM14);
+
+// Only touched briefly in ISR -> marked volatile for compiler safety.
+volatile uint32_t g_tickCount = 0U;
+volatile bool g_heartbeatDue = false;
+volatile bool g_serialReportDue = false;
+volatile bool g_sensorReadDue = false;
+
+// ---------------------------------------------------------------------------
+// Application State (Main Context Only — Never Accessed Inside ISR)
+// ---------------------------------------------------------------------------
+enum class ThermalZone : uint8_t {
+  WAITING,
+  COOL,
+  WARM,
+  HOT,
+  SENSOR_FAULT
+};
+
+struct SensorState {
+  float temperatureC = 0.0f;
+  float humidityPct = 0.0f;
+  bool hasValidReading = false;
+  bool lastReadOk = false;
+  uint32_t readCount = 0U;
+  uint32_t errorCount = 0U;
+  uint8_t consecutiveErrors = 0U;
+  ThermalZone zone = ThermalZone::WAITING;
+};
+
+SensorState g_sensor;
+uint32_t g_loopIterations = 0U;
+uint32_t g_lastLoopCount = 0U;
+bool g_faultBlinkState = false;
+
+// ---------------------------------------------------------------------------
+// Hardware Timer Interrupt Service Routine (TIM14 Update Event)
+// ---------------------------------------------------------------------------
+// Design rules followed inside this ISR:
+//   - No delay(), no Serial I/O, no sensor bit-banging, no float math.
+//   - Only increments a tick counter and raises boolean task flags.
+void onSchedulerTick(void) {
+  const uint32_t tick = g_tickCount + 1U;
+  g_tickCount = tick;
+
+  if ((tick % HEARTBEAT_TICKS) == 0U) {
+    g_heartbeatDue = true;
+  }
+  if ((tick % SERIAL_REPORT_TICKS) == 0U) {
+    g_serialReportDue = true;
+  }
+  if ((tick % SENSOR_READ_TICKS) == 0U) {
+    g_sensorReadDue = true;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+const char *zoneToLabel(ThermalZone zone) {
+  switch (zone) {
+    case ThermalZone::COOL:
+      return "COOL";
+    case ThermalZone::WARM:
+      return "WARM";
+    case ThermalZone::HOT:
+      return "HOT";
+    case ThermalZone::SENSOR_FAULT:
+      return "FAULT";
+    case ThermalZone::WAITING:
+    default:
+      return "WAIT";
+  }
+}
+
+const char *zoneToLedLabel(ThermalZone zone) {
+  switch (zone) {
+    case ThermalZone::COOL:
+      return "GREEN";
+    case ThermalZone::WARM:
+      return "YELLOW";
+    case ThermalZone::HOT:
+      return "RED";
+    case ThermalZone::SENSOR_FAULT:
+      return "BLINK_ALL";
+    case ThermalZone::WAITING:
+    default:
+      return "NONE";
+  }
+}
+
+void setStatusLeds(bool greenOn, bool yellowOn, bool redOn) {
+  digitalWrite(LED_GREEN_PIN, greenOn ? HIGH : LOW);
+  digitalWrite(LED_YELLOW_PIN, yellowOn ? HIGH : LOW);
+  digitalWrite(LED_RED_PIN, redOn ? HIGH : LOW);
+}
+
+void updateLedsForZone(ThermalZone zone) {
+  switch (zone) {
+    case ThermalZone::COOL:
+      setStatusLeds(true, false, false);
+      break;
+    case ThermalZone::WARM:
+      setStatusLeds(false, true, false);
+      break;
+    case ThermalZone::HOT:
+      setStatusLeds(false, false, true);
+      break;
+    case ThermalZone::SENSOR_FAULT:
+      setStatusLeds(g_faultBlinkState, g_faultBlinkState, g_faultBlinkState);
+      break;
+    case ThermalZone::WAITING:
+    default:
+      setStatusLeds(false, false, false);
+      break;
+  }
+}
+
+ThermalZone classifyTemperature(float tempC) {
+  if (tempC < TEMP_WARN_C) {
+    return ThermalZone::COOL;
+  }
+  if (tempC < TEMP_ALERT_C) {
+    return ThermalZone::WARM;
+  }
+  return ThermalZone::HOT;
+}
+
+// ---------------------------------------------------------------------------
+// Cooperative Tasks (Executed in Main loop(), Scheduled by TIM14 Flags)
+// ---------------------------------------------------------------------------
+
+// Task 1: Every 2000 ms (0.5 Hz) — Sample DHT22 and update thermal LED state.
+void taskReadSensorAndUpdateLeds(void) {
+  // force=true on readTemperature() ensures our hardware timer (not Adafruit's
+  // internal millis() cache) governs the 2000 ms sampling interval; then
+  // readHumidity(false) reuses the same 40-bit DHT22 frame without a second
+  // bus transaction.
+  const float tempC = g_dht.readTemperature(false, true);
+  const float humPct = g_dht.readHumidity(false);
+
+  if (isnan(tempC) || isnan(humPct)) {
+    g_sensor.lastReadOk = false;
+    g_sensor.errorCount++;
+    if (g_sensor.consecutiveErrors < 255U) {
+      g_sensor.consecutiveErrors++;
+    }
+
+    if (g_sensor.consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
+      g_sensor.zone = ThermalZone::SENSOR_FAULT;
+    }
+    return;
+  }
+
+  g_sensor.temperatureC = tempC;
+  g_sensor.humidityPct = humPct;
+  g_sensor.hasValidReading = true;
+  g_sensor.lastReadOk = true;
+  g_sensor.readCount++;
+  g_sensor.consecutiveErrors = 0U;
+  g_sensor.zone = classifyTemperature(tempC);
+
+  updateLedsForZone(g_sensor.zone);
+}
+
+// Task 2: Every 1000 ms (1.0 Hz) — Stream telemetry & timing diagnostics.
+void taskPrintTelemetry(uint32_t tickSnapshot, uint32_t loopsThisWindow) {
+  const uint32_t elapsedMs = millis();
+
+  Serial.print("[t=");
+  Serial.print(elapsedMs / 1000U);
+  Serial.print('.');
+  const uint32_t msFrac = elapsedMs % 1000U;
+  if (msFrac < 100U) {
+    Serial.print('0');
+  }
+  if (msFrac < 10U) {
+    Serial.print('0');
+  }
+  Serial.print(msFrac);
+  Serial.print("s | tick=");
+  Serial.print(tickSnapshot);
+  Serial.print("] ");
+
+  if (!g_sensor.hasValidReading) {
+    Serial.print("DHT22=stabilizing");
+  } else {
+    Serial.print("Temp=");
+    Serial.print(g_sensor.temperatureC, 1);
+    Serial.print("C  Hum=");
+    Serial.print(g_sensor.humidityPct, 1);
+    Serial.print('%');
+  }
+
+  Serial.print("  Zone=");
+  Serial.print(zoneToLabel(g_sensor.zone));
+  Serial.print("  LED=");
+  Serial.print(zoneToLedLabel(g_sensor.zone));
+  Serial.print("  Reads=");
+  Serial.print(g_sensor.readCount);
+  Serial.print("  Errs=");
+  Serial.print(g_sensor.errorCount);
+  Serial.print("  Loops/s=");
+  Serial.println(loopsThisWindow);
+
+  if (g_sensor.hasValidReading && !g_sensor.lastReadOk) {
+    Serial.println("  [WARN] Latest DHT22 read failed; holding last valid reading.");
+  }
+}
+
+// Task 3: Every 500 ms (2.0 Hz) — Heartbeat indicator (plus fault blink).
+void taskHeartbeat(void) {
+  digitalToggle(LED_HEARTBEAT_PIN);
+
+  if (g_sensor.zone == ThermalZone::SENSOR_FAULT) {
+    g_faultBlinkState = !g_faultBlinkState;
+    updateLedsForZone(g_sensor.zone);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Arduino Setup & Main Loop
+// ---------------------------------------------------------------------------
+void setup() {
+  pinMode(LED_GREEN_PIN, OUTPUT);
+  pinMode(LED_YELLOW_PIN, OUTPUT);
+  pinMode(LED_RED_PIN, OUTPUT);
+  pinMode(LED_HEARTBEAT_PIN, OUTPUT);
+
+  setStatusLeds(false, false, false);
+  digitalWrite(LED_HEARTBEAT_PIN, LOW);
+
+  // Enable internal pull-up as a safeguard alongside the external 10 kOhm pull-up.
+  pinMode(DHT_PIN, INPUT_PULLUP);
+
+  Serial.begin(115200);
+  Serial.println();
+  Serial.println("================================================================");
+  Serial.println(" STM32 NUCLEO-C031C6 Non-Blocking Temperature Monitor (TIM14)");
+  Serial.println("================================================================");
+  Serial.println("Rates: Heartbeat=500ms | Serial=1000ms | DHT22+LEDs=2000ms");
+  Serial.println("LEDs : GREEN(<25C)=PB0 | YELLOW(25-30C)=PB1 | RED(>=30C)=PB2");
+  Serial.println("Note : First DHT22 reading arrives at t=2.0s (power-up settle).");
+  Serial.println("================================================================");
+
+  g_dht.begin();
+
+  // Configure TIM14 to generate a deterministic 2 Hz (500 ms) update interrupt.
+  g_schedulerTimer.pause();
+  g_schedulerTimer.setOverflow(TIMER_TICK_HZ, HERTZ_FORMAT);
+  g_schedulerTimer.attachInterrupt(onSchedulerTick);
+  g_schedulerTimer.resume();
+}
+
+void loop() {
+  // Count every main-loop iteration to prove loop() never blocks.
+  g_loopIterations++;
+
+  // Atomically snapshot and clear ISR-raised task flags in a tiny critical section.
+  bool runHeartbeat = false;
+  bool runSensorRead = false;
+  bool runSerialReport = false;
+  uint32_t tickSnapshot = 0U;
+
+  noInterrupts();
+  if (g_heartbeatDue || g_sensorReadDue || g_serialReportDue) {
+    runHeartbeat = g_heartbeatDue;
+    runSensorRead = g_sensorReadDue;
+    runSerialReport = g_serialReportDue;
+    tickSnapshot = g_tickCount;
+
+    g_heartbeatDue = false;
+    g_sensorReadDue = false;
+    g_serialReportDue = false;
+  }
+  interrupts();
+
+  // Task 1 executes BEFORE Task 2 so that at shared 2 s boundaries the Serial
+  // report immediately displays the freshly acquired measurement.
+  if (runSensorRead) {
+    taskReadSensorAndUpdateLeds();
+  }
+
+  if (runSerialReport) {
+    g_lastLoopCount = g_loopIterations;
+    g_loopIterations = 0U;
+    taskPrintTelemetry(tickSnapshot, g_lastLoopCount);
+  }
+
+  if (runHeartbeat) {
+    taskHeartbeat();
+  }
+
+  // Remaining CPU time is immediately available for future non-blocking tasks
+  // (button debouncing, UART command parsing, watchdog refresh, etc.).
+}
